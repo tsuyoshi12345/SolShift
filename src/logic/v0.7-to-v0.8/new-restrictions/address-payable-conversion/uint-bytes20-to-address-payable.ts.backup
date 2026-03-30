@@ -1,0 +1,253 @@
+/**
+ * Uint/Bytes20 to Address Payable Conversion Upgrader
+ *
+ * Solidity 0.8 では、address 型への明示的な変換は常に address (非 payable) を返します。
+ * uint160 または bytes20 から address payable への変換には2段階の変換が必要です。
+ *
+ * 変換例:
+ *   address(u)  → payable(address(u))   (u が uint160/uint256 の場合)
+ *   address(b)  → payable(address(b))   (b が bytes20 の場合)
+ *
+ * 検出条件:
+ *   - FunctionCall（型変換）
+ *   - Expression が ElementaryTypeNameExpression で名前が "address"
+ *   - 引数の型が整数型（uint160, uint256 など）または bytes20
+ *   - 既に payable() でラップされていない
+ *
+ * 注意:
+ *   - address(addr) のような address → address 変換は対象外
+ *   - 整数/bytes20 からの address 変換は payable 化しても副作用がないため一律変換
+ */
+
+import {
+    SourceUnit,
+    FunctionCall,
+    ASTNode,
+    ASTContext
+} from 'solc-typed-ast';
+import { BaseASTUpgrader } from '../../../base';
+
+/** 整数型のパターン */
+const UINT_TYPE_PATTERN = /^uint\d*$/;
+const INT_TYPE_PATTERN = /^int\d*$/;
+/** bytes20 型のパターン */
+const BYTES20_PATTERN = /^bytes20$/;
+
+interface ConversionTarget {
+    offset: number;
+    length: number;
+    originalText: string;
+}
+
+export class UintToAddressPayableUpgrader extends BaseASTUpgrader<SourceUnit> {
+    readonly name = 'uintToAddressPayable';
+    readonly description = 'Wrap address(uint) and address(bytes20) with payable() for address payable conversion';
+
+    /**
+     * SourceUnit ノードのみをサポート
+     */
+    isSupportedNode(node: ASTNode): node is SourceUnit {
+        return node.type === 'SourceUnit';
+    }
+
+    /**
+     * ソースコード位置情報をパース
+     */
+    private parseSourceLocation(src: string): { offset: number; length: number } {
+        const [offset, length] = src.split(':').map(Number);
+        return { offset, length };
+    }
+
+    /**
+     * 型が整数型かチェック
+     */
+    private isIntegerType(typeString: string): boolean {
+        if (!typeString) return false;
+        const normalized = typeString.trim();
+        return UINT_TYPE_PATTERN.test(normalized) || INT_TYPE_PATTERN.test(normalized);
+    }
+
+    /**
+     * 型が bytes20 かチェック
+     */
+    private isBytes20Type(typeString: string): boolean {
+        if (!typeString) return false;
+        const normalized = typeString.trim();
+        return BYTES20_PATTERN.test(normalized);
+    }
+
+    /**
+     * 型が変換対象（整数または bytes20）かチェック
+     */
+    private isConvertibleType(typeString: string): boolean {
+        return this.isIntegerType(typeString) || this.isBytes20Type(typeString);
+    }
+
+    /**
+     * FunctionCall が address(uint) または address(bytes20) パターンかチェック
+     */
+    private isAddressUintConversion(funcCall: FunctionCall, sourceCode: string): boolean {
+        // Expression が ElementaryTypeNameExpression で "address" かチェック
+        const expr = funcCall.vExpression;
+        if (!expr) return false;
+
+        // typeString または src からチェック
+        const exprType = expr.type;
+        if (exprType !== 'ElementaryTypeNameExpression') {
+            return false;
+        }
+
+        // 名前が address かチェック
+        const typeName = (expr as any).typeName;
+        if (typeName) {
+            const name = typeof typeName === 'string' ? typeName : typeName.name;
+            if (name !== 'address') {
+                return false;
+            }
+        } else {
+            // typeString から判定
+            const typeString = (expr as any).typeString || '';
+            if (!typeString.includes('address')) {
+                return false;
+            }
+        }
+
+        // 引数が1つで整数型かチェック
+        const args = funcCall.vArguments;
+        if (!args || args.length !== 1) {
+            return false;
+        }
+
+        const arg = args[0];
+        const argTypeString = (arg as any).typeString || '';
+        
+        // 引数が整数型または bytes20 かチェック
+        return this.isConvertibleType(argTypeString);
+    }
+
+    /**
+     * 親ノードが payable() 呼び出しかチェック（二重変換防止）
+     */
+    private isAlreadyWrappedWithPayable(funcCall: FunctionCall, sourceCode: string): boolean {
+        const { offset, length } = this.parseSourceLocation(funcCall.src);
+        const text = sourceCode.slice(offset, offset + length);
+
+        // ソースコードでチェック: 直前に "payable(" があるか
+        if (offset >= 8) {
+            const prefix = sourceCode.slice(offset - 8, offset);
+            if (prefix.includes('payable(')) {
+                return true;
+            }
+        }
+
+        // 親ノードをチェック
+        const parent = (funcCall as any).parent;
+        if (parent && parent.type === 'FunctionCall') {
+            const parentExpr = parent.vExpression;
+            if (parentExpr) {
+                const parentTypeName = (parentExpr as any).typeName;
+                if (parentTypeName) {
+                    const name = typeof parentTypeName === 'string' ? parentTypeName : parentTypeName.name;
+                    if (name === 'payable') {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * 変換対象の address(uint) を収集
+     */
+    private collectAddressUintConversions(
+        sourceUnit: SourceUnit,
+        sourceCode: string
+    ): ConversionTarget[] {
+        const targets: ConversionTarget[] = [];
+
+        const functionCalls = sourceUnit.getChildrenByType(FunctionCall);
+
+        for (const funcCall of functionCalls) {
+            // address(uint) パターンかチェック
+            if (!this.isAddressUintConversion(funcCall, sourceCode)) {
+                continue;
+            }
+
+            // 既に payable() でラップされていないかチェック
+            if (this.isAlreadyWrappedWithPayable(funcCall, sourceCode)) {
+                continue;
+            }
+
+            const { offset, length } = this.parseSourceLocation(funcCall.src);
+            const originalText = sourceCode.slice(offset, offset + length);
+
+            targets.push({
+                offset,
+                length,
+                originalText
+            });
+        }
+
+        return targets;
+    }
+
+    /**
+     * ソースコード変換を実行
+     */
+    private transformInSource(
+        sourceUnit: SourceUnit,
+        targets: ConversionTarget[]
+    ): void {
+        if (targets.length === 0) return;
+
+        const originalSourceCode = sourceUnit.sourceEntryKey;
+
+        // 降順でソート（後ろから置換して位置ずれを防ぐ）
+        targets.sort((a, b) => b.offset - a.offset);
+
+        // 重複除去（同じ offset の置換は1つだけ）
+        const seen = new Set<number>();
+        const uniqueTargets = targets.filter(t => {
+            if (seen.has(t.offset)) return false;
+            seen.add(t.offset);
+            return true;
+        });
+
+        // 置換を適用
+        let sourceCode = originalSourceCode;
+        for (const { offset, length, originalText } of uniqueTargets) {
+            // address(u) → payable(address(u))
+            const newCode = `payable(${originalText})`;
+            sourceCode =
+                sourceCode.slice(0, offset) +
+                newCode +
+                sourceCode.slice(offset + length);
+        }
+
+        sourceUnit.sourceEntryKey = sourceCode;
+    }
+
+    /**
+     * メイン処理
+     */
+    process(node: SourceUnit, context: ASTContext): void {
+        const sourceCode = node.sourceEntryKey;
+
+        // 変換対象を収集
+        const targets = this.collectAddressUintConversions(node, sourceCode);
+
+        if (targets.length === 0) {
+            console.log('[UintToAddressPayable] No address(uint/bytes20) conversions found');
+            return;
+        }
+
+        console.log(`[UintToAddressPayable] Found ${targets.length} address(uint/bytes20) conversion(s)`);
+
+        // ソースコード変換
+        this.transformInSource(node, targets);
+
+        console.log('[UintToAddressPayable] address(uint/bytes20) wrapped with payable() successfully');
+    }
+}

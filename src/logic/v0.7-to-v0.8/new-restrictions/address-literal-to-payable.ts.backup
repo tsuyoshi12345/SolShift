@@ -1,0 +1,249 @@
+/**
+ * address-literal-to-payable.ts
+ * 
+ * Solidity 0.8 新しい制限: アドレスリテラルは address 型（非payable）になる
+ * 
+ * Breaking Change (0.8.0):
+ * - 0.7以前: アドレスリテラル（0x...）は暗黙的に address payable に変換可能
+ * - 0.8以降: アドレスリテラルは address 型（非payable）、明示的に payable() で変換が必要
+ * 
+ * 変換対象（必要な場合のみ変換）:
+ * 1. address payable 型の変数宣言で、初期値が直接リテラルの場合
+ * 2. address payable 型の変数への代入で、右辺が直接リテラルの場合
+ * 
+ * Examples:
+ * - address payable public x = 0xf846f84841b3242Ccdeac8c43C9cF73Bd781baA7;
+ *   → address payable public x = payable(0xf846f84841b3242Ccdeac8c43C9cF73Bd781baA7);
+ * 
+ * - owner = 0x1234567890123456789012345678901234567890;
+ *   → owner = payable(0x1234567890123456789012345678901234567890);
+ *   （owner が address payable 型の場合のみ）
+ * 
+ * Note:
+ * - address(LITERAL) の形式は AddressPayableConversionUpgrader で対応
+ * - このアップグレーダーは直接リテラル代入のみを対象とする
+ * - 必要な場合（address payable が期待される文脈）のみ変換を適用
+ */
+
+import {
+    ASTNode,
+    ASTContext,
+    SourceUnit,
+    VariableDeclaration,
+    Assignment,
+    Literal,
+} from 'solc-typed-ast';
+import { BaseASTUpgrader } from '../../base';
+
+interface ConversionTarget {
+    offset: number;
+    length: number;
+    originalText: string;
+}
+
+/**
+ * アドレスリテラルを payable() でラップするアップグレーダー
+ * address payable が期待される文脈でのみ変換を適用
+ */
+export class AddressLiteralToPayableUpgrader extends BaseASTUpgrader<SourceUnit> {
+    readonly name = 'addressLiteralToPayable';
+    readonly description = 'Wrap address literals with payable() when assigned to address payable variables';
+
+    /**
+     * SourceUnit のみを処理対象とする
+     */
+    isSupportedNode(node: ASTNode): node is SourceUnit {
+        return node instanceof SourceUnit || node.constructor.name === 'SourceUnit';
+    }
+
+    /**
+     * ノードタイプを取得（モックとの互換性のため）
+     */
+    private getNodeType(node: ASTNode): string {
+        return (node as any).type || node.constructor.name;
+    }
+
+    /**
+     * ソースコード位置情報をパース
+     */
+    private parseSourceLocation(src: string): { offset: number; length: number } {
+        const [offset, length] = src.split(':').map(Number);
+        return { offset, length };
+    }
+
+    /**
+     * リテラルがアドレスリテラルかどうかをチェック
+     * - 40桁の16進数（0x...）
+     * - または数値リテラル
+     */
+    private isAddressLiteral(literal: Literal): boolean {
+        if (literal.kind !== 'number') return false;
+        
+        const value = literal.value;
+        // 40桁の16進数（Ethereumアドレス）
+        if (/^0x[0-9a-fA-F]{40}$/i.test(value)) {
+            return true;
+        }
+        // その他の16進数（ただし40桁以下で、アドレスとして使われる可能性がある）
+        if (/^0x[0-9a-fA-F]+$/i.test(value)) {
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * typeString が address payable を含むかチェック
+     */
+    private isAddressPayableType(typeString: string): boolean {
+        if (!typeString) return false;
+        return typeString.includes('address payable');
+    }
+
+    /**
+     * 既に payable() でラップされていないかチェック
+     */
+    private isAlreadyWrapped(offset: number, sourceCode: string): boolean {
+        if (offset >= 8) {
+            const prefix = sourceCode.slice(Math.max(0, offset - 10), offset).trim();
+            if (prefix.endsWith('payable(')) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 変数宣言の初期値がアドレスリテラルの場合を収集
+     * address payable 型の変数に対してのみ変換を適用
+     */
+    private collectVariableDeclarations(sourceUnit: SourceUnit, sourceCode: string): ConversionTarget[] {
+        const targets: ConversionTarget[] = [];
+
+        for (const varDecl of sourceUnit.getChildrenByType(VariableDeclaration, true)) {
+            const typeString = (varDecl as any).typeString || '';
+            
+            // address payable 型でなければスキップ（必要な場合のみ変換）
+            if (!this.isAddressPayableType(typeString)) {
+                continue;
+            }
+
+            const initValue = varDecl.vValue;
+            if (!initValue) continue;
+
+            const valueType = this.getNodeType(initValue);
+            if (valueType !== 'Literal') continue;
+
+            const literal = initValue as Literal;
+            if (!this.isAddressLiteral(literal)) continue;
+
+            // 既に payable() でラップされていないかチェック
+            if (!literal.src) continue;
+            const { offset, length } = this.parseSourceLocation(literal.src);
+            
+            if (this.isAlreadyWrapped(offset, sourceCode)) {
+                continue;
+            }
+
+            const originalText = sourceCode.slice(offset, offset + length);
+            targets.push({ offset, length, originalText });
+        }
+
+        return targets;
+    }
+
+    /**
+     * 代入文の右辺がアドレスリテラルの場合を収集
+     * 左辺が address payable 型の場合のみ変換を適用
+     */
+    private collectAssignments(sourceUnit: SourceUnit, sourceCode: string): ConversionTarget[] {
+        const targets: ConversionTarget[] = [];
+
+        for (const assignment of sourceUnit.getChildrenByType(Assignment, true)) {
+            // 左辺の型が address payable かチェック（必要な場合のみ変換）
+            const lhsTypeString = (assignment.vLeftHandSide as any)?.typeString || '';
+            if (!this.isAddressPayableType(lhsTypeString)) {
+                continue;
+            }
+
+            const rhs = assignment.vRightHandSide;
+            if (!rhs) continue;
+
+            const rhsType = this.getNodeType(rhs);
+            if (rhsType !== 'Literal') continue;
+
+            const literal = rhs as Literal;
+            if (!this.isAddressLiteral(literal)) continue;
+
+            // 既に payable() でラップされていないかチェック
+            if (!literal.src) continue;
+            const { offset, length } = this.parseSourceLocation(literal.src);
+            
+            if (this.isAlreadyWrapped(offset, sourceCode)) {
+                continue;
+            }
+
+            const originalText = sourceCode.slice(offset, offset + length);
+            targets.push({ offset, length, originalText });
+        }
+
+        return targets;
+    }
+
+    /**
+     * ソースコード変換を実行
+     */
+    private transformInSource(sourceUnit: SourceUnit, targets: ConversionTarget[]): void {
+        if (targets.length === 0) return;
+
+        let sourceCode = sourceUnit.sourceEntryKey;
+
+        // 降順でソート（後ろから置換して位置ずれを防ぐ）
+        targets.sort((a, b) => b.offset - a.offset);
+
+        // 重複除去（同じ offset の置換は1つだけ）
+        const seen = new Set<number>();
+        const uniqueTargets = targets.filter(t => {
+            if (seen.has(t.offset)) return false;
+            seen.add(t.offset);
+            return true;
+        });
+
+        // 置換を適用
+        for (const { offset, length, originalText } of uniqueTargets) {
+            // 0x... → payable(0x...)
+            const newCode = `payable(${originalText})`;
+            sourceCode =
+                sourceCode.slice(0, offset) +
+                newCode +
+                sourceCode.slice(offset + length);
+        }
+
+        sourceUnit.sourceEntryKey = sourceCode;
+    }
+
+    /**
+     * メイン処理
+     */
+    process(node: SourceUnit, context: ASTContext): void {
+        const sourceCode = node.sourceEntryKey;
+
+        // 変換対象を収集（必要な場合のみ）
+        const varDeclTargets = this.collectVariableDeclarations(node, sourceCode);
+        const assignmentTargets = this.collectAssignments(node, sourceCode);
+        const allTargets = [...varDeclTargets, ...assignmentTargets];
+
+        if (allTargets.length === 0) {
+            console.log('[AddressLiteralToPayable] No address literals need wrapping');
+            return;
+        }
+
+        console.log(`[AddressLiteralToPayable] Found ${allTargets.length} address literal(s) to wrap`);
+        console.log(`  - Variable declarations: ${varDeclTargets.length}`);
+        console.log(`  - Assignments: ${assignmentTargets.length}`);
+
+        // ソースコード変換
+        this.transformInSource(node, allTargets);
+
+        console.log(`[APPLIED] AddressLiteralToPayableUpgrader: アドレスリテラルを payable() でラップ（${allTargets.length}個）`);
+    }
+}

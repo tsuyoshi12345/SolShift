@@ -1,0 +1,434 @@
+/**
+ * TxOrigin/MsgSender Type Upgrader
+ *
+ * Solidity 0.8 では、tx.origin と msg.sender の型が address payable から address に変更されました。
+ * address payable として使用している箇所では明示的に payable() でラップする必要があります。
+ *
+ * 変換例:
+ *   tx.origin.transfer(amount)  → payable(tx.origin).transfer(amount)
+ *   msg.sender.send(amount)     → payable(msg.sender).send(amount)
+ *   address payable owner = msg.sender; → address payable owner = payable(msg.sender);
+ *   owner = msg.sender;         → owner = payable(msg.sender); (owner が address payable 型)
+ *   foo(msg.sender);            → foo(payable(msg.sender)); (パラメータが address payable 型)
+ *   return msg.sender;          → return payable(msg.sender); (戻り値が address payable 型)
+ *
+ * 検出優先順位:
+ *   1. msg.sender.transfer / msg.sender.send を見つける → payable(msg.sender) に置換
+ *   2. address payable 型が期待される場所にある msg.sender を見つける → payable(msg.sender) に置換
+ */
+
+import {
+    SourceUnit,
+    MemberAccess,
+    FunctionCall,
+    VariableDeclaration,
+    Assignment,
+    Return,
+    ASTNode,
+    ASTContext
+} from 'solc-typed-ast';
+import { BaseASTUpgrader } from '../../base';
+
+/** payable 専用のメソッド名 */
+const PAYABLE_METHODS = new Set(['transfer', 'send']);
+
+/** 対象のグローバル変数 */
+const TARGET_GLOBALS = ['tx.origin', 'msg.sender'];
+
+interface ConversionTarget {
+    offset: number;
+    length: number;
+    originalText: string;
+}
+
+export class TxOriginMsgSenderUpgrader extends BaseASTUpgrader<SourceUnit> {
+    readonly name = 'txOriginMsgSender';
+    readonly description = 'Wrap tx.origin/msg.sender with payable() when used as address payable';
+
+    /**
+     * SourceUnit ノードのみをサポート
+     */
+    isSupportedNode(node: ASTNode): node is SourceUnit {
+        return node.type === 'SourceUnit';
+    }
+
+    /**
+     * ソースコード位置情報をパース
+     */
+    private parseSourceLocation(src: string): { offset: number; length: number } {
+        const [offset, length] = src.split(':').map(Number);
+        return { offset, length };
+    }
+
+    /**
+     * MemberAccess がターゲットグローバル変数を参照しているかチェック
+     */
+    private isTargetGlobalAccess(memberAccess: MemberAccess, sourceCode: string): string | null {
+        const { offset, length } = this.parseSourceLocation(memberAccess.src);
+        const text = sourceCode.slice(offset, offset + length);
+        
+        for (const global of TARGET_GLOBALS) {
+            if (text === global) {
+                return global;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * payable メソッド呼び出しのベースとして使われている tx.origin/msg.sender を検出
+     * 例: tx.origin.transfer(amount), msg.sender.send(amount)
+     */
+    private collectPayableMethodCalls(
+        sourceUnit: SourceUnit,
+        sourceCode: string
+    ): ConversionTarget[] {
+        const targets: ConversionTarget[] = [];
+
+        // MemberAccess を検索
+        const memberAccesses = sourceUnit.getChildrenByType(MemberAccess);
+        
+        for (const ma of memberAccesses) {
+            // transfer, send などの payable メソッドかチェック
+            if (!PAYABLE_METHODS.has(ma.memberName)) {
+                continue;
+            }
+
+            // vExpression が MemberAccess で tx.origin または msg.sender かチェック
+            const expr = ma.vExpression;
+            if (expr && expr.type === 'MemberAccess') {
+                const innerMa = expr as MemberAccess;
+                const globalName = this.isTargetGlobalAccess(innerMa, sourceCode);
+                if (globalName) {
+                    const { offset, length } = this.parseSourceLocation(innerMa.src);
+                    targets.push({
+                        offset,
+                        length,
+                        originalText: globalName
+                    });
+                }
+            }
+        }
+
+        return targets;
+    }
+
+    /**
+     * address payable 型の変数宣言で初期値が tx.origin/msg.sender の場合を検出
+     * 例: address payable owner = msg.sender;
+     */
+    private collectPayableVariableDeclarations(
+        sourceUnit: SourceUnit,
+        sourceCode: string
+    ): ConversionTarget[] {
+        const targets: ConversionTarget[] = [];
+
+        const varDecls = sourceUnit.getChildrenByType(VariableDeclaration);
+        
+        for (const varDecl of varDecls) {
+            // typeString が address payable かチェック
+            const typeString = (varDecl as any).typeString || '';
+            if (!typeString.includes('address payable')) {
+                continue;
+            }
+
+            // 初期値があるかチェック
+            const initValue = varDecl.vValue;
+            if (!initValue) {
+                continue;
+            }
+
+            // 初期値が MemberAccess で tx.origin または msg.sender かチェック
+            if (initValue.type === 'MemberAccess') {
+                const ma = initValue as MemberAccess;
+                const globalName = this.isTargetGlobalAccess(ma, sourceCode);
+                if (globalName) {
+                    const { offset, length } = this.parseSourceLocation(ma.src);
+                    targets.push({
+                        offset,
+                        length,
+                        originalText: globalName
+                    });
+                }
+            }
+        }
+
+        return targets;
+    }
+
+    /**
+     * FunctionCallOptions の value オプションで使われている場合を検出
+     * 例: addr.call{value: 1 ether}("") で addr が tx.origin/msg.sender
+     */
+    private collectCallValueUsage(
+        sourceUnit: SourceUnit,
+        sourceCode: string
+    ): ConversionTarget[] {
+        const targets: ConversionTarget[] = [];
+
+        // FunctionCallOptions を検索
+        const allNodes = sourceUnit.getChildrenBySelector(() => true);
+        
+        for (const node of allNodes) {
+            if (node.type === 'FunctionCallOptions') {
+                // FunctionCallOptions の expression が MemberAccess で
+                // その expression が tx.origin/msg.sender の場合
+                const fcOpts = node as any;
+                const expr = fcOpts.vExpression;
+                
+                if (expr && expr.type === 'MemberAccess') {
+                    const outerMa = expr as MemberAccess;
+                    // call メソッドかチェック
+                    if (outerMa.memberName === 'call') {
+                        const innerExpr = outerMa.vExpression;
+                        if (innerExpr && innerExpr.type === 'MemberAccess') {
+                            const innerMa = innerExpr as MemberAccess;
+                            const globalName = this.isTargetGlobalAccess(innerMa, sourceCode);
+                            if (globalName) {
+                                const { offset, length } = this.parseSourceLocation(innerMa.src);
+                                targets.push({
+                                    offset,
+                                    length,
+                                    originalText: globalName
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        return targets;
+    }
+
+    /**
+     * address payable 型の変数への代入で右辺が tx.origin/msg.sender の場合を検出
+     * 例: owner = msg.sender; (owner が address payable 型)
+     */
+    private collectPayableAssignments(
+        sourceUnit: SourceUnit,
+        sourceCode: string
+    ): ConversionTarget[] {
+        const targets: ConversionTarget[] = [];
+
+        const allNodes = sourceUnit.getChildrenBySelector(() => true);
+        
+        for (const node of allNodes) {
+            if (node.type === 'Assignment') {
+                const assignment = node as Assignment;
+                
+                // 左辺の型が address payable かチェック
+                const lhsTypeString = (assignment.vLeftHandSide as any)?.typeString || '';
+                if (!lhsTypeString.includes('address payable')) {
+                    continue;
+                }
+
+                // 右辺が MemberAccess で tx.origin または msg.sender かチェック
+                const rhs = assignment.vRightHandSide;
+                if (rhs && rhs.type === 'MemberAccess') {
+                    const ma = rhs as MemberAccess;
+                    const globalName = this.isTargetGlobalAccess(ma, sourceCode);
+                    if (globalName) {
+                        const { offset, length } = this.parseSourceLocation(ma.src);
+                        targets.push({
+                            offset,
+                            length,
+                            originalText: globalName
+                        });
+                    }
+                }
+            }
+        }
+
+        return targets;
+    }
+
+    /**
+     * 関数呼び出しの引数で address payable 型が期待される場所の tx.origin/msg.sender を検出
+     * 例: foo(msg.sender) でパラメータが address payable 型
+     */
+    private collectPayableFunctionArguments(
+        sourceUnit: SourceUnit,
+        sourceCode: string
+    ): ConversionTarget[] {
+        const targets: ConversionTarget[] = [];
+
+        const functionCalls = sourceUnit.getChildrenByType(FunctionCall);
+        
+        for (const funcCall of functionCalls) {
+            // 引数を取得
+            const args = funcCall.vArguments;
+            if (!args || args.length === 0) {
+                continue;
+            }
+
+            // 呼び出し先の関数定義を取得（型情報から）
+            // typeString に "function (...)" のようなパターンがあれば解析
+            const funcTypeString = (funcCall.vExpression as any)?.typeString || '';
+            
+            // パラメータ型を抽出 (簡易的な解析)
+            const paramMatch = funcTypeString.match(/function\s*\(([^)]*)\)/);
+            if (!paramMatch) {
+                continue;
+            }
+
+            const paramTypes = paramMatch[1].split(',').map((s: string) => s.trim());
+
+            // 各引数をチェック
+            for (let i = 0; i < args.length && i < paramTypes.length; i++) {
+                const arg = args[i];
+                const paramType = paramTypes[i];
+
+                // パラメータ型が address payable で、引数が tx.origin/msg.sender の場合
+                if (paramType.includes('address payable') && arg.type === 'MemberAccess') {
+                    const ma = arg as MemberAccess;
+                    const globalName = this.isTargetGlobalAccess(ma, sourceCode);
+                    if (globalName) {
+                        const { offset, length } = this.parseSourceLocation(ma.src);
+                        targets.push({
+                            offset,
+                            length,
+                            originalText: globalName
+                        });
+                    }
+                }
+            }
+        }
+
+        return targets;
+    }
+
+    /**
+     * return 文で戻り値型が address payable の場合の tx.origin/msg.sender を検出
+     * 例: return msg.sender; (戻り値型が address payable)
+     */
+    private collectPayableReturns(
+        sourceUnit: SourceUnit,
+        sourceCode: string
+    ): ConversionTarget[] {
+        const targets: ConversionTarget[] = [];
+
+        const allNodes = sourceUnit.getChildrenBySelector(() => true);
+        
+        for (const node of allNodes) {
+            if (node.type === 'Return') {
+                const returnStmt = node as any;
+                const returnExpr = returnStmt.vExpression;
+                
+                if (!returnExpr) {
+                    continue;
+                }
+
+                // 戻り値の型が address payable かチェック
+                // (戻り値型は関数定義から取得する必要があるが、簡易的に typeString を使用)
+                const returnTypeString = returnExpr.typeString || '';
+
+                // returnExpr が MemberAccess で tx.origin または msg.sender かチェック
+                if (returnExpr.type === 'MemberAccess') {
+                    const ma = returnExpr as MemberAccess;
+                    const globalName = this.isTargetGlobalAccess(ma, sourceCode);
+                    if (globalName) {
+                        // 親の関数定義を探して戻り値型をチェック
+                        let parent = returnStmt.parent;
+                        while (parent && parent.type !== 'FunctionDefinition') {
+                            parent = parent.parent;
+                        }
+
+                        if (parent) {
+                            const funcDef = parent as any;
+                            const returnParams = funcDef.vReturnParameters?.vParameters || [];
+                            const hasPayableReturn = returnParams.some(
+                                (p: any) => (p.typeString || '').includes('address payable')
+                            );
+
+                            if (hasPayableReturn) {
+                                const { offset, length } = this.parseSourceLocation(ma.src);
+                                targets.push({
+                                    offset,
+                                    length,
+                                    originalText: globalName
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        return targets;
+    }
+
+    /**
+     * ソースコード変換を実行
+     */
+    private transformInSource(
+        sourceUnit: SourceUnit,
+        targets: ConversionTarget[]
+    ): void {
+        if (targets.length === 0) return;
+
+        const originalSourceCode = sourceUnit.sourceEntryKey;
+
+        // 降順でソート（後ろから置換して位置ずれを防ぐ）
+        targets.sort((a, b) => b.offset - a.offset);
+
+        // 重複除去（同じ offset の置換は1つだけ）
+        const seen = new Set<number>();
+        const uniqueTargets = targets.filter(t => {
+            if (seen.has(t.offset)) return false;
+            seen.add(t.offset);
+            return true;
+        });
+
+        // 置換を適用
+        let sourceCode = originalSourceCode;
+        for (const { offset, length, originalText } of uniqueTargets) {
+            const newCode = `payable(${originalText})`;
+            sourceCode =
+                sourceCode.slice(0, offset) +
+                newCode +
+                sourceCode.slice(offset + length);
+        }
+
+        sourceUnit.sourceEntryKey = sourceCode;
+    }
+
+    /**
+     * メイン処理
+     */
+    process(node: SourceUnit, context: ASTContext): void {
+        const sourceCode = node.sourceEntryKey;
+
+        // 優先順位1: msg.sender.transfer / msg.sender.send を検出
+        const payableMethodTargets = this.collectPayableMethodCalls(node, sourceCode);
+        
+        // 優先順位2: address payable 型が期待される場所を検出
+        const variableDeclTargets = this.collectPayableVariableDeclarations(node, sourceCode);
+        const assignmentTargets = this.collectPayableAssignments(node, sourceCode);
+        const functionArgTargets = this.collectPayableFunctionArguments(node, sourceCode);
+        const returnTargets = this.collectPayableReturns(node, sourceCode);
+        const callValueTargets = this.collectCallValueUsage(node, sourceCode);
+
+        // すべてのターゲットを結合
+        const allTargets = [
+            ...payableMethodTargets,
+            ...variableDeclTargets,
+            ...assignmentTargets,
+            ...functionArgTargets,
+            ...returnTargets,
+            ...callValueTargets
+        ];
+
+        if (allTargets.length === 0) {
+            console.log('[TxOriginMsgSender] No tx.origin/msg.sender payable conversions needed');
+            return;
+        }
+
+        console.log(`[TxOriginMsgSender] Found ${allTargets.length} conversion target(s)`);
+
+        // ソースコード変換
+        this.transformInSource(node, allTargets);
+
+        console.log('[TxOriginMsgSender] tx.origin/msg.sender wrapped with payable() successfully');
+    }
+}

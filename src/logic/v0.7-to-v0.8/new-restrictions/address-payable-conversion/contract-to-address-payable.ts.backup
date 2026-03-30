@@ -1,0 +1,250 @@
+/**
+ * Contract/This to Address Payable Conversion Upgrader
+ *
+ * Solidity 0.8 では、address(contract) や address(this) は常に非 payable な address を返します。
+ * 以前は、コントラクトが Ether を受信できるかどうかに依存していました。
+ *
+ * 変換例:
+ *   address(c)     → payable(address(c))     (c がコントラクト型の場合)
+ *   address(this)  → payable(address(this))
+ *
+ * 検出条件:
+ *   - FunctionCall（型変換）
+ *   - Expression が ElementaryTypeNameExpression で名前が "address"
+ *   - 引数の型が Contract Type または this キーワード
+ *   - 既に payable() でラップされていない
+ *
+ * 注意:
+ *   - payable(address(...)) で生成される address payable は、通常の address が
+ *     必要な場所でも暗黙的変換が可能なため、一律変換して問題なし
+ */
+
+import {
+    SourceUnit,
+    FunctionCall,
+    ASTNode,
+    ASTContext,
+    Identifier
+} from 'solc-typed-ast';
+import { BaseASTUpgrader } from '../../../base';
+
+/** コントラクト型のパターン */
+const CONTRACT_TYPE_PATTERN = /^contract\s+\w+/;
+
+interface ConversionTarget {
+    offset: number;
+    length: number;
+    originalText: string;
+}
+
+export class ContractToAddressPayableUpgrader extends BaseASTUpgrader<SourceUnit> {
+    readonly name = 'contractToAddressPayable';
+    readonly description = 'Wrap address(contract) and address(this) with payable() for address payable conversion';
+
+    /**
+     * SourceUnit ノードのみをサポート
+     */
+    isSupportedNode(node: ASTNode): node is SourceUnit {
+        return node.type === 'SourceUnit';
+    }
+
+    /**
+     * ソースコード位置情報をパース
+     */
+    private parseSourceLocation(src: string): { offset: number; length: number } {
+        const [offset, length] = src.split(':').map(Number);
+        return { offset, length };
+    }
+
+    /**
+     * 型がコントラクト型かチェック
+     */
+    private isContractType(typeString: string): boolean {
+        if (!typeString) return false;
+        const normalized = typeString.trim();
+        return CONTRACT_TYPE_PATTERN.test(normalized);
+    }
+
+    /**
+     * 引数が this キーワードかチェック
+     */
+    private isThisKeyword(arg: ASTNode): boolean {
+        // Identifier で name が "this" の場合
+        if (arg.type === 'Identifier') {
+            const identifier = arg as Identifier;
+            return identifier.name === 'this';
+        }
+        return false;
+    }
+
+    /**
+     * FunctionCall が address(contract) または address(this) パターンかチェック
+     */
+    private isAddressContractConversion(funcCall: FunctionCall, sourceCode: string): boolean {
+        // Expression が ElementaryTypeNameExpression で "address" かチェック
+        const expr = funcCall.vExpression;
+        if (!expr) return false;
+
+        const exprType = expr.type;
+        if (exprType !== 'ElementaryTypeNameExpression') {
+            return false;
+        }
+
+        // 名前が address かチェック
+        const typeName = (expr as any).typeName;
+        if (typeName) {
+            const name = typeof typeName === 'string' ? typeName : typeName.name;
+            if (name !== 'address') {
+                return false;
+            }
+        } else {
+            // typeString から判定
+            const typeString = (expr as any).typeString || '';
+            if (!typeString.includes('address')) {
+                return false;
+            }
+        }
+
+        // 引数が1つかチェック
+        const args = funcCall.vArguments;
+        if (!args || args.length !== 1) {
+            return false;
+        }
+
+        const arg = args[0];
+
+        // 引数が this キーワードかチェック
+        if (this.isThisKeyword(arg)) {
+            return true;
+        }
+
+        // 引数がコントラクト型かチェック
+        const argTypeString = (arg as any).typeString || '';
+        return this.isContractType(argTypeString);
+    }
+
+    /**
+     * 親ノードが payable() 呼び出しかチェック（二重変換防止）
+     */
+    private isAlreadyWrappedWithPayable(funcCall: FunctionCall, sourceCode: string): boolean {
+        const { offset, length } = this.parseSourceLocation(funcCall.src);
+
+        // ソースコードでチェック: 直前に "payable(" があるか
+        if (offset >= 8) {
+            const prefix = sourceCode.slice(offset - 8, offset);
+            if (prefix.includes('payable(')) {
+                return true;
+            }
+        }
+
+        // 親ノードをチェック
+        const parent = (funcCall as any).parent;
+        if (parent && parent.type === 'FunctionCall') {
+            const parentExpr = parent.vExpression;
+            if (parentExpr) {
+                const parentTypeName = (parentExpr as any).typeName;
+                if (parentTypeName) {
+                    const name = typeof parentTypeName === 'string' ? parentTypeName : parentTypeName.name;
+                    if (name === 'payable') {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * 変換対象の address(contract)/address(this) を収集
+     */
+    private collectAddressContractConversions(
+        sourceUnit: SourceUnit,
+        sourceCode: string
+    ): ConversionTarget[] {
+        const targets: ConversionTarget[] = [];
+
+        const functionCalls = sourceUnit.getChildrenByType(FunctionCall);
+
+        for (const funcCall of functionCalls) {
+            // address(contract) または address(this) パターンかチェック
+            if (!this.isAddressContractConversion(funcCall, sourceCode)) {
+                continue;
+            }
+
+            // 既に payable() でラップされていないかチェック
+            if (this.isAlreadyWrappedWithPayable(funcCall, sourceCode)) {
+                continue;
+            }
+
+            const { offset, length } = this.parseSourceLocation(funcCall.src);
+            const originalText = sourceCode.slice(offset, offset + length);
+
+            targets.push({
+                offset,
+                length,
+                originalText
+            });
+        }
+
+        return targets;
+    }
+
+    /**
+     * ソースコード変換を実行
+     */
+    private transformInSource(
+        sourceUnit: SourceUnit,
+        targets: ConversionTarget[]
+    ): void {
+        if (targets.length === 0) return;
+
+        const originalSourceCode = sourceUnit.sourceEntryKey;
+
+        // 降順でソート（後ろから置換して位置ずれを防ぐ）
+        targets.sort((a, b) => b.offset - a.offset);
+
+        // 重複除去（同じ offset の置換は1つだけ）
+        const seen = new Set<number>();
+        const uniqueTargets = targets.filter(t => {
+            if (seen.has(t.offset)) return false;
+            seen.add(t.offset);
+            return true;
+        });
+
+        // 置換を適用
+        let sourceCode = originalSourceCode;
+        for (const { offset, length, originalText } of uniqueTargets) {
+            // address(c) → payable(address(c))
+            const newCode = `payable(${originalText})`;
+            sourceCode =
+                sourceCode.slice(0, offset) +
+                newCode +
+                sourceCode.slice(offset + length);
+        }
+
+        sourceUnit.sourceEntryKey = sourceCode;
+    }
+
+    /**
+     * メイン処理
+     */
+    process(node: SourceUnit, context: ASTContext): void {
+        const sourceCode = node.sourceEntryKey;
+
+        // 変換対象を収集
+        const targets = this.collectAddressContractConversions(node, sourceCode);
+
+        if (targets.length === 0) {
+            console.log('[ContractToAddressPayable] No address(contract)/address(this) conversions found');
+            return;
+        }
+
+        console.log(`[ContractToAddressPayable] Found ${targets.length} address(contract/this) conversion(s)`);
+
+        // ソースコード変換
+        this.transformInSource(node, targets);
+
+        console.log(`[APPLIED] ContractToAddressPayableUpgrader: address(contract/this) を payable() でラップ（${targets.length}個）`);
+    }
+}

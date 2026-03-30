@@ -1,0 +1,37 @@
+[profile.default]
+src = "src"
+out = "out"
+libs = ["lib"]
+test = "test"
+auto_detect_solc = true
+evm_version = "shanghai"
+optimizer = true
+optimizer_runs = 200
+verbosity = 2
+fs_permissions = [{ access = "read", path = "src/" }]
+
+# auto_detect_solc=true により original.sol (0.4.x) も適切な solc で自動コンパイル
+# テストでは deployCode() で original のアーティファクトをデプロイ
+
+# smartbugs のみテスト用プロファイル (reentrancy_study/solidifi には pragma 不足のファイルあり)
+[profile.smartbugs]
+src = "src/smartbugs"
+out = "out"
+libs = ["lib"]
+test = "test"
+auto_detect_solc = true
+evm_version = "shanghai"
+optimizer = true
+optimizer_runs = 200
+verbosity = 2
+fs_permissions = [{ access = "read", path = "src/" }]
+
+[profile.default.fuzz]
+runs = 256
+max_test_rejects = 65536
+
+[profile.ci]
+verbosity = 3
+
+[profile.ci.fuzz]
+runs = 10000

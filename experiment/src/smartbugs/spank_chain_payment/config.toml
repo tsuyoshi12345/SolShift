@@ -1,0 +1,150 @@
+# Auto-generated per-contract configuration
+# Contract: LedgerChannel (spank_chain_payment)
+
+[contract]
+name = "LedgerChannel"
+dataset = "smartbugs"
+contract_id = "spank_chain_payment"
+source = "dataset/smartbugs-curated/spank_chain_payment.sol"
+
+[[vulnerability]]
+name = "reentrancy"
+note = "MaliciousToken.transfer()コールバック経由のリエントランシー。createChannel→LCOpenTimeout。ETH送金は.transfer()で2300gasガス制限あるが、ERC20トークンのtransferコールバックで再入可能"
+
+  [vulnerability.information]
+  attack_type = "cross_contract_reentrancy"
+  check_type = "if"
+  check_code = "if(Channels[_lcID].initialDeposit[0] != 0)"
+  interaction_type = "transfer"
+  interaction_code = "Channels[_lcID].partyAddresses[0].transfer(Channels[_lcID].ethBalances[0])"
+  effect_type = "special"
+  effect_code = "delete Channels[_lcID]"
+  variable_name = "Channels"
+  variable_type = "mapping_struct"
+  variable_access = "Channels[_lcID]"
+
+[[attack_plan]]
+name = "default"
+vulnerability_name = "reentrancy"
+
+upgraded_protected = false
+  [attack_plan.program]
+  pattern = "payment_channel"
+  deposit_func = ""
+  deposit_takes_address = false
+  deposit_takes_uint = false
+  withdraw_func = ""
+  withdraw_takes_amount = false
+
+  [attack_plan.test]
+  needs_timelock = true
+  helper_contract = ""
+  init_pattern = false
+  needs_deposit_func = false
+  balance_var = ""
+  attack_amount = "1 ether"
+  victim_deposit_ether = 5
+  attack_amount_ether = 1
+  victim_deposit_finney = 5000
+  attack_amount_finney = 1000
+  max_attacks = 3
+  expected_original_result = "attack_success"
+  expected_upgraded_result = "attack_fail"
+
+# ---------------------------------------------------------------------------
+# テストシナリオ定義 — 各テスト関数の検証内容・判定基準を記述
+# ---------------------------------------------------------------------------
+
+# 選択式フィールドの許容値メモ
+# reentrancy_impact: 許容値
+#   none = 正常系テスト / 攻撃シナリオなし
+#   ether_theft = ETH の不正引き出し
+#   token_theft = トークンの不正取得
+#   state_inconsistency = 状態変数の不整合
+#   dos = サービス拒否 (DoS)
+#   event_pollution = イベントログの汚染
+# verdict / original_verdict / upgraded_verdict: 許容値
+#   no_attack = 攻撃テストではない
+#   attack_success = 攻撃成功を期待
+#   attack_blocked = 攻撃がブロックされることを期待
+
+[[test_scenarios]]
+name = "test_ReentrancyDrainsETH_OnOriginal"
+attack_plan = "default"
+vulnerability = "reentrancy"
+description = "Verify ETH drain via reentrancy"
+reentrancy_impact = "token_theft"
+focus_point = "balance"
+verdict = "attack_success"
+
+[[test_scenarios]]
+name = "test_ExactDrainAmount_OnOriginal"
+attack_plan = "default"
+vulnerability = "reentrancy"
+description = "Verify exact drain amount"
+reentrancy_impact = "token_theft"
+focus_point = "balance"
+verdict = "attack_success"
+
+[[test_scenarios]]
+name = "test_ChannelDeletedAfterAttack_OnOriginal"
+attack_plan = "default"
+vulnerability = "reentrancy"
+description = "Verify channel deletion after attack"
+reentrancy_impact = "state_inconsistency"
+focus_point = "state"
+verdict = "attack_success"
+
+[[test_scenarios]]
+name = "test_AttackerCanWithdrawProfit_OnOriginal"
+attack_plan = "default"
+vulnerability = "reentrancy"
+description = "Verify attacker profit withdrawal"
+reentrancy_impact = "token_theft"
+focus_point = "balance"
+verdict = "attack_success"
+
+[[test_scenarios]]
+name = "test_NormalTimeoutNoExtraDrain_OnOriginal"
+attack_plan = "default"
+vulnerability = "reentrancy"
+description = "Verify no extra drain on normal timeout"
+reentrancy_impact = "none"
+focus_point = "balance"
+verdict = "no_attack"
+
+[[test_scenarios]]
+name = "test_AttackSucceeds_OnOriginal"
+attack_plan = "default"
+vulnerability = "reentrancy"
+description = "Reentrancy attack test: Attack succeeds on Original"
+reentrancy_impact = "token_theft"
+focus_point = "balance"
+verdict = "attack_success"
+
+[[test_scenarios]]
+name = "test_AttackAlsoSucceeds_OnUpgraded"
+attack_plan = "default"
+vulnerability = "reentrancy"
+description = "Reentrancy attack test: Attack also succeeds on Upgraded"
+reentrancy_impact = "token_theft"
+focus_point = "balance"
+verdict = "attack_success"
+
+# Flat [test] section for vm.parseToml* compatibility
+[test]
+snapshot_enabled = true
+victim_deposit_finney = 5000
+attack_amount_finney = 1000
+max_attacks = 3
+
+# レポート表示用ラベルマッピング（内部キー → 表示名）
+[test.evidence_settings]
+snapshot_order = [
+  "Victim_balance",
+  "Attacker_balance",
+  "Victim_channelEthBalance",
+]
+Victim_balance = "LedgerChannel.balance"
+Attacker_balance = "LedgerChannel_Attacker.balance"
+Victim_channelEthBalance = "LedgerChannel.channelEthBalance"

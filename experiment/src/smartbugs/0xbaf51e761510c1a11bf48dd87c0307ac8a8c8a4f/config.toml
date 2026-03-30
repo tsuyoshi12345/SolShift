@@ -1,0 +1,97 @@
+# Auto-generated per-contract configuration
+# Contract: ETH_VAULT (0xbaf5_eth_vault2)
+
+[contract]
+name = "ETH_VAULT"
+dataset = "smartbugs"
+contract_id = "0xbaf5_eth_vault2"
+source = "dataset/smartbugs-curated/0xbaf51e761510c1a11bf48dd87c0307ac8a8c8a4f.sol"
+
+[[vulnerability]]
+name = "reentrancy"
+note = "Type B: 1 ETH以上, Log依存"
+
+  [vulnerability.information]
+  attack_type = "unit_reentrancy"
+  interaction_type = "call"
+  effect_type = "subtract"
+
+[[attack_plan]]
+name = "default"
+vulnerability_name = "reentrancy"
+
+upgraded_protected = true
+  [attack_plan.program]
+  pattern = "standard"
+  deposit_func = "Deposit"
+  deposit_takes_address = false
+  deposit_takes_uint = false
+  withdraw_func = "CashOut"
+  withdraw_takes_amount = true
+
+  [attack_plan.test]
+  needs_timelock = false
+  helper_contract = "Log"
+  init_pattern = false
+  needs_deposit_func = false
+  balance_var = ""
+  attack_amount = "1 ether"
+  victim_deposit_ether = 5
+  attack_amount_ether = 1
+  victim_deposit_finney = 5000
+  attack_amount_finney = 1001
+  max_attacks = 3
+  expected_original_result = "attack_success"
+  expected_upgraded_result = "attack_fail"
+
+# ---------------------------------------------------------------------------
+# テストシナリオ定義 — 各テスト関数の検証内容・判定基準を記述
+# ---------------------------------------------------------------------------
+
+# 選択式フィールドの許容値メモ
+# reentrancy_impact: 許容値
+#   none = 正常系テスト / 攻撃シナリオなし
+#   ether_theft = ETH の不正引き出し
+#   token_theft = トークンの不正取得
+#   state_inconsistency = 状態変数の不整合
+#   dos = サービス拒否 (DoS)
+#   event_pollution = イベントログの汚染
+# verdict / original_verdict / upgraded_verdict: 許容値
+#   no_attack = 攻撃テストではない
+#   attack_success = 攻撃成功を期待
+#   attack_blocked = 攻撃がブロックされることを期待
+
+[[test_scenarios]]
+name = "test_AttackSucceeds_OnOriginal"
+attack_plan = "default"
+vulnerability = "reentrancy"
+description = "Reentrancy attack test: Attack succeeds on Original"
+reentrancy_impact = "ether_theft"
+focus_point = "balance"
+verdict = "attack_success"
+
+[[test_scenarios]]
+name = "test_AttackFails_OnUpgraded"
+attack_plan = "default"
+vulnerability = "reentrancy"
+description = "Reentrancy attack test: Attack blocked on Upgraded"
+reentrancy_impact = "ether_theft"
+focus_point = "balance"
+verdict = "attack_blocked"
+
+# Flat [test] section for vm.parseToml* compatibility
+[test]
+victim_deposit_finney = 5000
+attack_amount_finney = 1001
+max_attacks = 3
+
+# レポート表示用ラベルマッピング（内部キー → 表示名）
+[test.evidence_settings]
+snapshot_order = [
+  "Victim_balance",
+  "Attacker_balance",
+  "Victim_balances[Attacker]",
+]
+Victim_balance = "ETH_VAULT.balance"
+Attacker_balance = "ETH_VAULT_Attacker.balance"
+"Victim_balances[Attacker]" = "ETH_VAULT.balances[Attacker]"

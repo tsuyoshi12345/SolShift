@@ -1,0 +1,60 @@
+# Auto-generated per-contract configuration
+# Contract: PRIVATE_ETH_CELL (0x4e73_private_eth_cell)
+
+[contract]
+name = "PRIVATE_ETH_CELL"
+dataset = "smartbugs"
+contract_id = "0x4e73_private_eth_cell"
+source = "dataset/smartbugs-curated/0x4e73b32ed6c35f570686b89848e5f39f20ecc106.sol"
+
+[[vulnerability]]
+name = "reentrancy"
+note = "Type A: MinSum 1 ETH, LogFile依存, SetLogFile()で初期化必要"
+
+  [vulnerability.information]
+  attack_type = "unit_reentrancy"
+  interaction_type = "call"
+  effect_type = "subtract"
+
+[[attack_plan]]
+name = "default"
+vulnerability_name = "reentrancy"
+upgraded_protected = true
+
+# ---------------------------------------------------------------------------
+# Test Scenario Definitions: Verification Details & Criteria
+# ---------------------------------------------------------------------------
+
+[[test_scenarios]]
+name = "test_AttackSucceeds_OnOriginal"
+attack_plan = "default"
+vulnerability = "reentrancy"
+description = "Reentrancy Attack Test: Success on Original"
+reentrancy_impact = "ether_theft"
+focus_point = "balance"
+verdict = "attack_success"
+
+[[test_scenarios]]
+name = "test_AttackFails_OnUpgraded"
+attack_plan = "default"
+vulnerability = "reentrancy"
+description = "Reentrancy Attack Test: Blocked on Upgraded"
+reentrancy_impact = "ether_theft"
+focus_point = "balance"
+verdict = "attack_blocked"
+
+# Flat [test] section for vm.parseToml* compatibility
+[test]
+victim_deposit_finney = 5000
+attack_amount_finney = 1000
+max_attacks = 3
+
+[test.evidence_settings]
+snapshot_order = [
+  "Victim_balance",
+  "Attacker_balance",
+  "Victim_balances[Attacker]",
+]
+Victim_balance = "PRIVATE_ETH_CELL.balance"
+Attacker_balance = "PRIVATE_ETH_CELL_Attacker.balance"
+"Victim_balances[Attacker]" = "PRIVATE_ETH_CELL.balances[Attacker]"

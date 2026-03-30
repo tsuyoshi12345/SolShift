@@ -1,0 +1,59 @@
+# Contract: PrivateBank (0x23a9_private_bank)
+
+[contract]
+name = "PrivateBank"
+dataset = "smartbugs"
+contract_id = "0x23a9_private_bank"
+source = "dataset/smartbugs-curated/0x23a91059fdc9579a9fbd0edc5f2ea0bfdb70deb4.sol"
+
+[[vulnerability]]
+name = "reentrancy"
+note = "Type B: 1 ETH以上, Log依存"
+
+  [vulnerability.information]
+  attack_type = "unit_reentrancy"
+  interaction_type = "call"
+  effect_type = "subtract"
+
+[[attack_plan]]
+name = "default"
+vulnerability_name = "reentrancy"
+upgraded_protected = true
+
+# ---------------------------------------------------------------------------
+# Test Scenario Definitions: Verification Details & Criteria
+# ---------------------------------------------------------------------------
+[[test_scenarios]]
+name = "test_AttackSucceeds_OnOriginal"
+attack_plan = "default"
+vulnerability = "reentrancy"
+description = "Reentrancy attack test: Attack succeeds on Original"
+reentrancy_impact = "ether_theft"
+focus_point = "balance"
+verdict = "attack_success"
+
+[[test_scenarios]]
+name = "test_AttackFails_OnUpgraded"
+attack_plan = "default"
+vulnerability = "reentrancy"
+description = "Reentrancy attack test: Attack blocked on Upgraded"
+reentrancy_impact = "ether_theft"
+focus_point = "balance"
+verdict = "attack_blocked"
+
+# Flat [test] section for vm.parseToml* compatibility
+[test]
+victim_deposit_finney = 5000
+attack_amount_finney = 1000
+max_attacks = 3
+
+# レポート表示用ラベルマッピング（内部キー → 表示名）
+[test.evidence_settings]
+snapshot_order = [
+  "Victim_balance",
+  "Attacker_balance",
+  "Victim_balances[Attacker]",
+]
+Victim_balance = "PrivateBank.balance"
+Attacker_balance = "PrivateBank_Attacker.balance"
+"Victim_balances[Attacker]" = "PrivateBank.balances[Attacker]"

@@ -1,0 +1,54 @@
+# Contract: PENNY_BY_PENNY (0x96ed_penny_by_penny)
+
+[contract]
+name = "PENNY_BY_PENNY"
+dataset = "smartbugs"
+contract_id = "0x96ed_penny_by_penny"
+source = "dataset/smartbugs-curated/0x96edbe868531bd23a6c05e9d0c424ea64fb1b78b.sol"
+
+[[vulnerability]]
+name = "reentrancy"
+note = "Put(uint _lockTime), unlockTime"
+
+[[attack_plan]]
+name = "default"
+vulnerability_name = "reentrancy"
+upgraded_protected = true
+
+# ---------------------------------------------------------------------------
+# Test Scenario Definitions: Verification Details & Criteria
+# ---------------------------------------------------------------------------
+[[test_scenarios]]
+name = "test_AttackSucceeds_OnOriginal"
+attack_plan = "default"
+vulnerability = "reentrancy"
+description = "Reentrancy attack test: Attack succeeds on Original"
+reentrancy_impact = "ether_theft"
+focus_point = "balance"
+verdict = "attack_success"
+
+[[test_scenarios]]
+name = "test_AttackFails_OnUpgraded"
+attack_plan = "default"
+vulnerability = "reentrancy"
+description = "Reentrancy attack test: Attack blocked on Upgraded"
+reentrancy_impact = "ether_theft"
+focus_point = "balance"
+verdict = "attack_blocked"
+
+# Flat [test] section for vm.parseToml* compatibility
+[test]
+victim_deposit_finney = 5000
+attack_amount_finney = 1000
+max_attacks = 3
+
+# レポート表示用ラベルマッピング（内部キー → 表示名）
+[test.evidence_settings]
+snapshot_order = [
+  "Victim_balance",
+  "Attacker_balance",
+  "Victim_Acc[Attacker].balance",
+]
+Victim_balance = "PENNY_BY_PENNY.balance"
+Attacker_balance = "PENNY_BY_PENNY_Attacker.balance"
+"Victim_Acc[Attacker].balance" = "PENNY_BY_PENNY.Acc[Attacker].balance"

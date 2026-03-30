@@ -1,0 +1,54 @@
+# Contract: X_WALLET (0x93c3_x_wallet)
+
+[contract]
+name = "X_WALLET"
+dataset = "smartbugs"
+contract_id = "0x93c3_x_wallet"
+source = "dataset/smartbugs-curated/0x93c32845fae42c83a70e5f06214c8433665c2ab5.sol"
+
+[[vulnerability]]
+name = "reentrancy"
+note = "Put(uint _unlockTime), unlockTime"
+
+[[attack_plan]]
+name = "default"
+vulnerability_name = "reentrancy"
+upgraded_protected = true
+
+# ---------------------------------------------------------------------------
+# Test Scenario Definitions: Verification Details & Criteria
+# ---------------------------------------------------------------------------
+[[test_scenarios]]
+name = "test_AttackSucceeds_OnOriginal"
+attack_plan = "default"
+vulnerability = "reentrancy"
+description = "Reentrancy attack test: Attack succeeds on Original"
+reentrancy_impact = "ether_theft"
+focus_point = "balance"
+verdict = "attack_success"
+
+[[test_scenarios]]
+name = "test_AttackFails_OnUpgraded"
+attack_plan = "default"
+vulnerability = "reentrancy"
+description = "Reentrancy attack test: Attack blocked on Upgraded"
+reentrancy_impact = "ether_theft"
+focus_point = "balance"
+verdict = "attack_blocked"
+
+# Flat [test] section for vm.parseToml* compatibility
+[test]
+victim_deposit_finney = 5000
+attack_amount_finney = 1000
+max_attacks = 3
+
+# レポート表示用ラベルマッピング（内部キー → 表示名）
+[test.evidence_settings]
+snapshot_order = [
+  "Victim_balance",
+  "Attacker_balance",
+  "Victim_Acc[Attacker].balance",
+]
+Victim_balance = "X_WALLET.balance"
+Attacker_balance = "X_WALLET_Attacker.balance"
+"Victim_Acc[Attacker].balance" = "X_WALLET.Acc[Attacker].balance"

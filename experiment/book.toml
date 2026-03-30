@@ -1,0 +1,12 @@
+[book]
+authors = []
+language = "ja"
+src = "docs"
+title = "Reentrancy Test — experiment guide"
+
+[build]
+build-dir = "book"
+
+[output.html]
+git-repository-url = ""
+no-section-label = false
